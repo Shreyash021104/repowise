@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from repowise.core.ingestion.dynamic_hints.base import DynamicEdge
 from repowise.core.ingestion.dynamic_hints.python_imports import (
     ModuleStringResolver,
@@ -99,6 +101,43 @@ def test_strings_in_comments_and_docstrings_add_nothing() -> None:
         ),
     }
     assert _refs(files, "src/app/doc.py") == {}
+
+
+_RUN = {
+    "src/app/__init__.py": "",
+    "src/app/__main__.py": "from app.tool import main\nmain()\n",
+    "src/app/tool.py": 'def main(): ...\n\n\nif __name__ == "__main__":\n    main()\n',
+    "src/app/plain.py": "def helper(): ...\n",
+    "src/lib/__init__.py": 'USAGE = "run __main__ yourself"\n',
+}
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ('subprocess.run([sys.executable, "-m", "app", "serve"])\n', "src/app/__main__.py"),
+        ('cmd = (sys.executable, *opts, "-m", "app.tool", *args)\n', "src/app/tool.py"),
+        ("cmd = [\n    python,\n    '-m',\n    'app.tool',\n]\n", "src/app/tool.py"),
+        ('["coverage", "run", "-m", "app"]\n', "src/app/__main__.py"),
+    ],
+)
+@pytest.mark.parametrize("rel", ["src/app/launch.py", "tests/utils/cmdline.py"])
+def test_a_module_run_with_dash_m_is_linked(rel: str, source: str, target: str) -> None:
+    assert _refs({**_RUN, rel: source}, rel) == {target: ()}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        '["git", "commit", "-m", "lib"]\n',  # a package python -m cannot run
+        '["pytest", "-m", "app.plain"]\n',  # a module with no main guard
+        '["black", "-m", "tool"]\n',  # no module of that name
+        '# subprocess.run([sys.executable, "-m", "app"])\n',
+        'def run():\n    """Same as [python, "-m", "app"]."""\n',
+    ],
+)
+def test_a_dash_m_word_python_would_not_run_adds_nothing(source: str) -> None:
+    assert _refs({**_RUN, "tests/test_app.py": source}, "tests/test_app.py") == {}
 
 
 def test_dotted_member_path_in_a_loader_file_names_the_member() -> None:

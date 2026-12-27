@@ -82,6 +82,12 @@ _SETTINGS = b'INSTALLED_APPS = [\n    "django.contrib.admin",\n    "polls",\n]\n
             b'importlib.import_module(f"pkg.plugins.{name}")\n',
             b'importlib.import_module(f"pkg.handlers.{name}")\n',
         ),
+        # A module run with ``-m``, named by one word.
+        (
+            "tests/cmdline.py",
+            b'cmd = [sys.executable, "-m", "app"]\n',
+            b'cmd = [sys.executable, "-m", "admin"]\n',
+        ),
         # A test naming a helper it runs by a path relative to itself.
         (
             "tests/test_server.py",

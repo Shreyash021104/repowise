@@ -19,7 +19,7 @@ This extractor recovers those edges generically. Every string it considers
 must resolve to a real in-repo module (via
 :func:`python_modules.build_python_module_index`); a string that names
 nothing in the repo adds nothing, and only strings that run count (a comment
-or docstring loads nothing). Three shapes are read:
+or docstring loads nothing). These shapes are read:
 
 * **Dotted module paths** (``"pkg.sub.mod"``), only in files that use
   dynamic-import machinery (:data:`_DYNAMIC_IMPORT_MARKERS`). Gating keeps a
@@ -44,6 +44,9 @@ or docstring loads nothing). Three shapes are read:
   pkgutil.iter_modules(__path__): import_module(f"{__name__}.{m.name}")``):
   every module the loop loads, read by
   :mod:`~.python_package_listing`, uncapped.
+* **A module run with** ``-m`` (``[sys.executable, "-m", "pkg.tool"]``) in any
+  file: a package's ``__main__``, or a module with a main guard. A name with
+  neither may be a commit message or a pytest marker and adds nothing.
 
 The mechanism is repo-agnostic: plugin registries, ``importlib`` loaders,
 entry-point dispatch tables and lazy CLI groups all reduce to these shapes.
@@ -83,6 +86,8 @@ _TEMPLATE_LOAD_RE = re.compile(
     rb"""(?:import_module|__import__)\(\s*"""
     rb"""(?:f(['"])([\w.{}]+)\1|(['"])((?:[a-zA-Z_]\w*\.)+)\3\s*\+)"""
 )
+# ``"-m", "pkg.tool"`` in an argument list. Group 3 is the module.
+_RUN_MODULE_RE = re.compile(rb"""(['"])-m\1\s*,\s*(['"])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\2""")
 _HOLE_RE = re.compile(r"\{[^{}]*\}")
 _SEGMENT = r"[a-zA-Z_]\w*"
 _DOTTED_PREFIX_RE = re.compile(rf"{_SEGMENT}(?:\.{_SEGMENT})*")
@@ -144,6 +149,15 @@ class ModuleStringResolver:
                 or any(word.search(m.group(1)) for m in _TOP_IMPORT_RE.finditer(blob))
             )
         return self._attrs[key]
+
+    def run_target(self, module: str) -> str | None:
+        """The file ``python -m module`` runs, or ``None`` when it could run none."""
+        if main := self.module_index.get(f"{module}.__main__"):
+            return main
+        target = self.module_index.get(module)
+        if target is None or target.endswith(_INIT_NAMES):
+            return None
+        return target if b"__main__" in self._source_of(target) else None
 
     def template_targets(self, template: str) -> list[str]:
         """Files of every module matching a load template; each hole is one segment."""
@@ -223,7 +237,8 @@ def python_dynamic_refs(rel: str, blob: bytes, resolver: ModuleStringResolver) -
     Pure over its inputs, so a caller holding source bytes needs no filesystem.
     """
     gated = any(marker in blob for marker in _DYNAMIC_IMPORT_MARKERS)
-    if not (gated or _ATTR_TAIL_RE.search(blob)):
+    runs = list(_RUN_MODULE_RE.finditer(blob)) if b"-m" in blob else []
+    if not (gated or runs or _ATTR_TAIL_RE.search(blob)):
         return {}
     # A loader outside tests; in a test a member path is a patch target.
     runtime = not is_test_related_path(rel)
@@ -238,6 +253,10 @@ def python_dynamic_refs(rel: str, blob: bytes, resolver: ModuleStringResolver) -
     for target, attr, _ in found:
         if attr is None or resolver.has_attr(target, attr):
             _add_ref(refs, target, attr)
+    for m in runs:
+        target = resolver.run_target(m.group(3).decode("ascii"))
+        if target and not _maybe_not_code(blob, triples, m.start()):
+            _add_ref(refs, target, None)
     if gated and runtime:
         # Raw text, since f-strings are not plain string tokens on newer
         # Pythons; a call in a comment or docstring is skipped by position.
@@ -263,14 +282,14 @@ def string_inputs(rel: str, blob: bytes) -> tuple:
     resolve with whether it may sit in a comment or docstring; where one may,
     the strings in code too, read the way the extractor reads them. Two
     versions alike here get the same refs from the same modules. Ceiling: a
-    ``module:attr`` reference also depends on the target defining *attr*,
-    which only the target's text says.
+    ``module:attr`` reference also depends on the target defining *attr*, and
+    a ``-m`` run on its main guard, which only the target's text says.
     """
     gates = tuple(m for m in _DYNAMIC_IMPORT_MARKERS if m in blob)
     triples = [m.start() for m in _TRIPLE_QUOTE_RE.finditer(blob)]
     found = {
         (m.group(0), _maybe_not_code(blob, triples, m.start()))
-        for r in (_DOTTED_STRING_RE, _ATTR_STRING_RE, _TEMPLATE_LOAD_RE)
+        for r in (_DOTTED_STRING_RE, _ATTR_STRING_RE, _TEMPLATE_LOAD_RE, _RUN_MODULE_RE)
         for m in r.finditer(blob)
     }
     # Tokenizing costs far more than the scan, so only where the extractor tokenizes.
